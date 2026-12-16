@@ -1,5 +1,5 @@
 [tool.poetry]
-name = "ati-monitor"
+name = "cargo-radar"
 version = "0.1.0"
 description = "Монитор грузовых тендеров ATI.SU"
 authors = []

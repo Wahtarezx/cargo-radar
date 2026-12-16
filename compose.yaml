@@ -16,7 +16,7 @@ services:
       retries: 20
   monitor:
     build: .
-    image: ati-monitor:local
+    image: cargo-radar:local
     restart: unless-stopped
     env_file: .env
     volumes:
