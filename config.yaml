@@ -1,0 +1,6 @@
+interval_seconds: 65
+filters:
+  regions: []  # ID регионов ATI, любой конец маршрута
+  min_tons: null
+  max_tons: null
+  bodies: []   # названия из справочника ATI

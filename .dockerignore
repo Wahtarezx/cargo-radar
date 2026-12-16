@@ -1,0 +1,7 @@
+*
+!monitor/*.py
+!monitor
+!pyproject.toml
+!poetry.lock
+!config.yaml
+!monitor/names.json

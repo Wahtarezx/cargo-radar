@@ -1,0 +1,25 @@
+[tool.poetry]
+name = "ati-monitor"
+version = "0.1.0"
+description = "Монитор грузовых тендеров ATI.SU"
+authors = []
+package-mode = false
+
+[tool.poetry.dependencies]
+python = ">=3.12,<3.13"
+aiogram = "^3.20"
+aiohttp = "^3.11"
+sqlalchemy = {version = "^2.0", extras = ["asyncio"]}
+asyncpg = "^0.30"
+pyyaml = "^6.0"
+pydantic = "^2.10"
+python-dotenv = "^1.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+pytest-asyncio = "^1.0"
+ruff = "^0.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
