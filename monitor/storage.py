@@ -284,7 +284,7 @@ async def deliver(db, send):
             .values(status="sending", attempts=attempt, due=None)
         )
     try:
-        msg = await send(row.body)
+        msg = await send(row)
     except Exception as exc:
         # A timeout may happen after Telegram has already accepted the message.
         retryable = isinstance(

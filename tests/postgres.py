@@ -131,7 +131,7 @@ async def check_recovery(db, data, rows):
     await recover_page(db, src)
     send = AsyncMock(return_value=SimpleNamespace(message_id=178))
     assert await deliver(db, send)
-    assert "уже закрыт" in send.await_args.args[0]
+    assert "уже закрыт" in send.await_args.args[0].body
     assert not await deliver(db, send)
     print("Archive OK: failure, resume, 501 entries, deduplication")
 
@@ -144,10 +144,10 @@ async def check_queue(db):
     assert not await deliver(db, failed)
     ok = AsyncMock(return_value=SimpleNamespace(message_id=42))
     assert await deliver(db, ok)
-    assert ok.await_args.args == ("2",)
+    assert ok.await_args.args[0].body == "2"
 
-    async def crash(body):
-        assert body == "3"
+    async def crash(row):
+        assert row.body == "3"
         raise asyncio.CancelledError
 
     try:

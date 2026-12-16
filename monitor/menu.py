@@ -12,6 +12,7 @@ from aiogram.exceptions import TelegramBadRequest
 from .domain import BODIES, NAMES
 from .source import Filters
 from .storage import settings
+from .route_menu import navigate
 
 REGIONS = {int(k): v for k, v in NAMES["regions"].items()}
 OPTIONS = {"regions": REGIONS, "bodies": BODIES}
@@ -138,11 +139,17 @@ def view(cfg, screen="home", page=0):
     return dict(text=text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-def dispatcher(db, defaults, owner, wake):
+def dispatcher(db, defaults, owner, wake, chat=None):
     dp = Dispatcher()
     waiting = False
     dp.message.filter(F.chat.id == owner, F.from_user.id == owner)
-    dp.callback_query.filter(F.from_user.id == owner, F.message.chat.id == owner)
+
+    @dp.callback_query(
+        F.message.chat.id == (chat or owner),
+        F.data.regexp(r"^route:[0-9]{1,10}:(?:-1|[0-9]{1,6})$"),
+    )
+    async def route_click(query):
+        await navigate(query, db)
 
     @dp.message(Command("settings", "start", "filters"))
     async def open_menu(msg):
@@ -150,7 +157,9 @@ def dispatcher(db, defaults, owner, wake):
         waiting = False
         await msg.answer(**view(await settings(db, defaults)))
 
-    @dp.callback_query(F.data.startswith("cr:"))
+    @dp.callback_query(
+        F.from_user.id == owner, F.message.chat.id == owner, F.data.startswith("cr:")
+    )
     async def click(query):
         nonlocal waiting
         parts = query.data.split(":", 3)
@@ -193,16 +202,15 @@ def dispatcher(db, defaults, owner, wake):
     return dp
 
 
-async def listen(db, bot, defaults, owner, wake):
-    if owner <= 0:
-        return
-    dp = dispatcher(db, defaults, owner, wake)
+async def listen(db, bot, defaults, owner, wake, chat):
+    dp = dispatcher(db, defaults, owner, wake, chat)
     try:
-        await bot.set_my_commands(
-            [BotCommand(command="settings", description="Настройки мониторинга")],
-            scope=BotCommandScopeChat(chat_id=owner),
-            request_timeout=10,
-        )
+        if owner > 0:
+            await bot.set_my_commands(
+                [BotCommand(command="settings", description="Настройки мониторинга")],
+                scope=BotCommandScopeChat(chat_id=owner),
+                request_timeout=10,
+            )
     except Exception as e:
         logging.warning("Не удалось зарегистрировать меню: %s", type(e).__name__)
     await dp.start_polling(

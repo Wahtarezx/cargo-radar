@@ -4,7 +4,6 @@ from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from html import escape
-from urllib.parse import quote
 
 NAMES = json.loads(Path(__file__).with_name("names.json").read_text())
 BODIES = {int(k): v for k, v in NAMES["car_types"].items()}
@@ -78,13 +77,10 @@ def date(s):
 
 
 def link(i):
-    query = quote(
-        json.dumps(dict(tender_id=str(i), tender_statuses=["0"]), separators=(",", ":"))
-    )
-    return f'<a href="https://ati.su/tenders?filter={query}">Открыть на ATI.SU</a>'
+    return f'<a href="https://ati.su/tenders/{int(i)}">Открыть тендер на ATI.SU</a>'
 
 
-def describe(t, cities):
+def route_lines(t, cities):
     def point(r, s):
         i = r.get(s + "_city_id")
         return cities.get(str(i)) or (
@@ -105,6 +101,12 @@ def describe(t, cities):
                 f"{name}, {tr.get('loading_capacity') or '—'} т, {tr.get('volume') or '—'} м³"
             )
         lines.append(line + "\n" + " / ".join(trucks)[:220])
+    return lines
+
+
+def describe(t, cities):
+    lines = route_lines(t, cities)
+    currency = NAMES["currencies"].get(str(t["currency_id"]), "валюта не указана")
     phase = {p["phase_type"]: p for p in t["phases"]}
     period = phase.get(1, {})
     freq = str(t["intensity_min"] or "—")
@@ -116,7 +118,7 @@ def describe(t, cities):
         "Груз": t["cargo_type_name"] or "не указан",
         "Предмет": (t["tender_subject"] or "")[:350],
         "Маршруты": "\n".join(lines[:6])
-        + (f"\nЕщё {len(lines) - 6} в карточке" if len(lines) > 6 else ""),
+        + (f"\nЕщё {len(lines) - 6} по кнопке ниже" if len(lines) > 6 else ""),
         "Интенсивность": f"{freq} {unit} {interval}"
         if t["intensity_min"]
         else "не указана",

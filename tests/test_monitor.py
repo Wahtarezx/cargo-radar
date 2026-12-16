@@ -44,6 +44,7 @@ def test_price(rows):
 def test_change(rows):
     t = rows["64544"]
     assert "ТНП → &lt;тест&gt;" in message(dict(t, cargo_type_name="<тест>"), {}, t)
+    assert 'href="https://ati.su/tenders/64544"' in message(t, {})
     assert "18.12.2026 23:00 МСК" in message(t, {})
 
 

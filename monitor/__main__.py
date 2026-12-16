@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 from .domain import BODIES, routes
 from .source import ATI, Config
 from .menu import listen
+from .route_menu import expand
 from .archive import reconcile, recover_page
 from .storage import (
     settings,
@@ -96,9 +97,13 @@ async def poll(db, source, config, once, wake=None):
 
 
 async def sender(db, bot, chat):
-    async def send(body):
+    async def send(event):
         return await bot.send_message(
-            chat, body, parse_mode="HTML", disable_web_page_preview=True
+            chat,
+            event.body,
+            reply_markup=expand(event),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
         )
 
     while True:
@@ -163,7 +168,16 @@ async def main():
                     owner = int(
                         os.getenv("TELEGRAM_ADMIN_ID") or os.environ["TELEGRAM_CHAT_ID"]
                     )
-                    group.create_task(listen(db, bot, config, owner, wake))
+                    group.create_task(
+                        listen(
+                            db,
+                            bot,
+                            config,
+                            owner,
+                            wake,
+                            int(os.environ["TELEGRAM_CHAT_ID"]),
+                        )
+                    )
                     group.create_task(poll(db, source, config, False, wake))
                     group.create_task(sender(db, bot, os.environ["TELEGRAM_CHAT_ID"]))
     finally:
