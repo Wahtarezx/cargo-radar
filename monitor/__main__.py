@@ -12,12 +12,24 @@ from dotenv import load_dotenv
 from sqlalchemy import select, text
 from .domain import BODIES, routes
 from .source import ATI, Config
-from .storage import reconcile, engine, setup, state, reserve, apply, deliver, audit
+from .menu import listen
+from .storage import (
+    settings,
+    reconcile,
+    engine,
+    setup,
+    state,
+    reserve,
+    apply,
+    deliver,
+    audit,
+)
 
 log = logging.getLogger("monitor")
 
 
-async def poll(db, source, config, once):
+async def poll(db, source, config, once, wake=None):
+    wake = wake or asyncio.Event()
     while True:
         start = time.monotonic()
         try:
@@ -41,7 +53,8 @@ async def poll(db, source, config, once):
                     )
                 except Exception:
                     log.exception("Справочник недоступен, показываю ID городов")
-            selected, count = await apply(db, found, config.filters, cities)
+            active = await settings(db, config)
+            selected, count = await apply(db, found, active.filters, cities)
             log.info(
                 "В выдаче %d, подходят %d, уведомлений %d", len(found), selected, count
             )
@@ -51,9 +64,18 @@ async def poll(db, source, config, once):
             log.exception("Снимок пропущен, состояние сохранено")
         if once:
             return
-        await asyncio.sleep(
-            max(1, config.interval_seconds - (time.monotonic() - start))
-        )
+        while True:
+            wake.clear()
+            try:
+                active = await settings(db, config)
+                delay = max(1, active.interval_seconds - (time.monotonic() - start))
+                await asyncio.wait_for(wake.wait(), delay)
+            except TimeoutError:
+                break
+            except Exception:
+                log.exception("Ошибка чтения настроек")
+                await asyncio.sleep(10)
+                break
 
 
 async def sender(db, bot, chat):
@@ -96,7 +118,10 @@ async def main():
                 return await audit(db, since)
             async with ClientSession(timeout=ClientTimeout(total=25)) as session:
                 return await reconcile(
-                    db, ATI(session, partial(reserve, db)), since, config.filters
+                    db,
+                    ATI(session, partial(reserve, db)),
+                    since,
+                    (await settings(db, config)).filters,
                 )
         async with (
             db.connect() as lock,
@@ -112,7 +137,12 @@ async def main():
                 raise SystemExit("Заполните Telegram в .env")
             async with Bot(os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(poll(db, source, config, False))
+                    wake = asyncio.Event()
+                    owner = int(
+                        os.getenv("TELEGRAM_ADMIN_ID") or os.environ["TELEGRAM_CHAT_ID"]
+                    )
+                    group.create_task(listen(db, bot, config, owner, wake))
+                    group.create_task(poll(db, source, config, False, wake))
                     group.create_task(sender(db, bot, os.environ["TELEGRAM_CHAT_ID"]))
     finally:
         await db.dispose()

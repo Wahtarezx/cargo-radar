@@ -268,3 +268,30 @@ async def reconcile(db, source, since, filters):
         "Не встречались в снимках, проверить вручную",
         sorted(candidates - seen),
     )
+
+
+preferences = Table("preferences", meta, pk(), Column("config", JSONB, nullable=False))
+
+
+async def settings(db, defaults, change=None):
+    from .source import Config
+
+    async with db.begin() as c:
+        if change:
+            await c.execute(select(state.c.id).with_for_update())
+        value = await c.scalar(
+            select(preferences.c.config).where(preferences.c.id == 1)
+        )
+        cfg = Config.model_validate(value) if value else defaults.model_copy(deep=True)
+        if change:
+            change(cfg)
+            cfg = Config.model_validate(cfg.model_dump())
+            from sqlalchemy.dialects.postgresql import insert as upsert
+
+            stmt = upsert(preferences).values(id=1, config=cfg.model_dump())
+            await c.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["id"], set_={"config": stmt.excluded.config}
+                )
+            )
+        return cfg

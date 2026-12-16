@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
 from sqlalchemy import text, event
-from monitor.source import Filters
+from monitor.source import Filters, Config
+from monitor.storage import settings
 from monitor.storage import engine, setup, apply, deliver, reserve
 
 
@@ -22,6 +23,11 @@ async def main():
             conn.exec_driver_sql(f"SET LOCAL search_path TO {schema}")
 
         await setup(db)
+        default = Config()
+        await settings(db, default, lambda cfg: cfg.filters.regions.append(151))
+        await db.dispose()
+        assert (await settings(db, default)).filters.regions == [151]
+        assert not default.filters.regions
         assert await reserve(db, 100) == 0 and await reserve(db, 103) == 58
         rows = json.loads(Path(__file__).with_name("sample.json").read_text())
         data = {64544: rows["64544"]}
