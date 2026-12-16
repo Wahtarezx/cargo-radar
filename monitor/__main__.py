@@ -13,9 +13,11 @@ from sqlalchemy import select, text
 from .domain import BODIES, routes
 from .source import ATI, Config
 from .menu import listen
+from .archive import reconcile, recover_page
 from .storage import (
     settings,
-    reconcile,
+    queue,
+    recover_inflight,
     engine,
     setup,
     state,
@@ -30,6 +32,7 @@ log = logging.getLogger("monitor")
 
 async def poll(db, source, config, once, wake=None):
     wake = wake or asyncio.Event()
+    recovery = True
     while True:
         start = time.monotonic()
         try:
@@ -54,14 +57,28 @@ async def poll(db, source, config, once, wake=None):
                 except Exception:
                     log.exception("Справочник недоступен, показываю ID городов")
             active = await settings(db, config)
-            selected, count = await apply(db, found, active.filters, cities)
+            selected, count = await apply(
+                db,
+                found,
+                active.filters,
+                cities,
+                recovery=recovery,
+                gap_seconds=max(180, active.interval_seconds + 90),
+            )
+            recovery = False
             log.info(
                 "В выдаче %d, подходят %d, уведомлений %d", len(found), selected, count
             )
         except Exception:
+            recovery = True
             if once:
                 raise
             log.exception("Снимок пропущен, состояние сохранено")
+        else:
+            try:
+                await recover_page(db, source)
+            except Exception:
+                log.exception("Ошибка архива, повтор после активного опроса")
         if once:
             return
         while True:
@@ -80,7 +97,7 @@ async def poll(db, source, config, once, wake=None):
 
 async def sender(db, bot, chat):
     async def send(body):
-        await bot.send_message(
+        return await bot.send_message(
             chat, body, parse_mode="HTML", disable_web_page_preview=True
         )
 
@@ -105,11 +122,15 @@ async def main():
     if set(config.filters.bodies) - set(BODIES.values()):
         raise ValueError("Неизвестный кузов, см. monitor/names.json")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    if cmd not in ("run", "once", "audit", "reconcile"):
+    if cmd not in ("run", "once", "audit", "reconcile", "queue"):
         raise SystemExit("run | once | audit <ISO date> | reconcile <ISO date>")
     db = engine()
     try:
         await setup(db)
+        if cmd == "queue":
+            if len(sys.argv) == 2:
+                return await queue(db)
+            return await queue(db, sys.argv[2], int(sys.argv[3]))
         if cmd in ("audit", "reconcile"):
             since = datetime.fromisoformat(sys.argv[2])
             if not since.tzinfo:
@@ -135,6 +156,7 @@ async def main():
                 return await poll(db, source, config, True)
             if not os.getenv("TELEGRAM_CHAT_ID") or not os.getenv("TELEGRAM_BOT_TOKEN"):
                 raise SystemExit("Заполните Telegram в .env")
+            await recover_inflight(db)
             async with Bot(os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
                 async with asyncio.TaskGroup() as group:
                     wake = asyncio.Event()

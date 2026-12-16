@@ -1,4 +1,13 @@
 import os
+import logging
+from datetime import timedelta
+from aiogram.exceptions import (
+    TelegramRetryAfter,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramUnauthorizedError,
+)
+from sqlalchemy import func, or_, BigInteger, Boolean
 from datetime import datetime, timezone
 from sqlalchemy import (
     URL,
@@ -56,6 +65,11 @@ events = Table(
     Column("payload", JSONB),
     Column("body", Text),
     Column("sent", DateTime(timezone=True)),
+    Column("status", Text, nullable=False, server_default="pending"),
+    Column("attempts", Integer, nullable=False, server_default="0"),
+    Column("due", DateTime(timezone=True)),
+    Column("error", Text),
+    Column("telegram_id", BigInteger),
 )
 
 
@@ -74,7 +88,21 @@ def engine():
 
 async def setup(db):
     async with db.begin() as c:
+        await c.execute(text("SELECT pg_advisory_xact_lock(187260)"))
         await c.run_sync(meta.create_all)
+        await c.execute(
+            text("""ALTER TABLE events
+          ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'pending',
+          ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS due timestamptz,
+          ADD COLUMN IF NOT EXISTS error text,
+          ADD COLUMN IF NOT EXISTS telegram_id bigint""")
+        )
+        await c.execute(
+            text(
+                "UPDATE events SET status='sent' WHERE sent IS NOT NULL AND status='pending'"
+            )
+        )
         await c.execute(
             text("INSERT INTO state VALUES(1,0,'{}') ON CONFLICT DO NOTHING")
         )
@@ -89,10 +117,39 @@ async def reserve(db, now):
         return 0
 
 
-async def apply(db, found, filters, cities):
+SOURCES = (0, 1)
+jobs = Table(
+    "backfills",
+    meta,
+    pk(),
+    Column("since", DateTime(timezone=True)),
+    Column("until", DateTime(timezone=True)),
+    Column("updated", DateTime(timezone=True), server_default=func.now()),
+    Column("cursor", Integer, server_default="0"),
+    Column("kind", Integer),
+    Column("filters", JSONB),
+    Column("done", Boolean, server_default="false"),
+)
+
+
+async def apply(db, found, filters, cities, *, recovery=False, gap_seconds=300):
     async with db.begin() as c:
         await c.execute(select(state).with_for_update())
-        initial = await c.scalar(select(runs.c.id).limit(1)) is None
+        last = await c.scalar(
+            select(runs.c.created).order_by(runs.c.id.desc()).limit(1)
+        )
+        initial = last is None
+        now = await c.scalar(select(func.now()))
+        if last and (recovery or (now - last).total_seconds() > gap_seconds):
+            for source_kind in SOURCES:
+                await c.execute(
+                    insert(jobs).values(
+                        since=last,
+                        until=now,
+                        kind=source_kind,
+                        filters=filters.model_dump(),
+                    )
+                )
         previous = {
             row.id: row
             for row in await c.execute(select(items).where(items.c.missing < 2))
@@ -153,26 +210,131 @@ async def apply(db, found, filters, cities):
         return len(matched), len(actions)
 
 
+async def recover_inflight(db):
+    # Only the holder of the singleton monitor lock may recover interrupted sends.
+    async with db.begin() as c:
+        result = await c.execute(
+            update(events)
+            .where(events.c.status == "sending")
+            .values(status="uncertain", error="Interrupted")
+        )
+        if result.rowcount:
+            logging.warning(
+                "Проверить доставку %s событий через queue", result.rowcount
+            )
+
+
+async def queue(db, action=None, event_id=None):
+    async with db.begin() as c:
+        if action:
+            if action not in ("retry", "confirm"):
+                raise ValueError("retry | confirm")
+            values = (
+                dict(status="pending", attempts=0, due=None, error=None)
+                if action == "retry"
+                else dict(status="sent", sent=func.now(), error="Confirmed manually")
+            )
+            result = await c.execute(
+                update(events)
+                .where(
+                    events.c.id == event_id,
+                    events.c.status.in_(["uncertain", "failed"]),
+                )
+                .values(**values)
+            )
+            if not result.rowcount:
+                raise ValueError("Нет такого события для ручной проверки")
+        for r in await c.execute(
+            select(
+                events.c.id,
+                events.c.tender,
+                events.c.kind,
+                events.c.status,
+                events.c.attempts,
+                events.c.due,
+                events.c.error,
+            )
+            .where(events.c.sent.is_(None))
+            .order_by(events.c.id)
+        ):
+            print(*r)
+
+
 async def deliver(db, send):
     async with db.begin() as c:
         row = (
             await c.execute(
                 select(events)
-                .where(events.c.sent.is_(None))
+                .where(
+                    events.c.sent.is_(None),
+                    events.c.status.in_(["pending", "retry"]),
+                    or_(events.c.due.is_(None), events.c.due <= func.now()),
+                )
                 .order_by(events.c.id)
                 .limit(1)
-                .with_for_update()
+                .with_for_update(skip_locked=True)
             )
         ).first()
         if not row:
             return False
-        await send(row.body)
+        attempt = row.attempts + 1
         await c.execute(
             update(events)
             .where(events.c.id == row.id)
-            .values(sent=datetime.now(timezone.utc))
+            .values(status="sending", attempts=attempt, due=None)
         )
-        return True
+    try:
+        msg = await send(row.body)
+    except Exception as exc:
+        # A timeout may happen after Telegram has already accepted the message.
+        retryable = isinstance(
+            exc,
+            (
+                TelegramRetryAfter,
+                TelegramBadRequest,
+                TelegramForbiddenError,
+                TelegramUnauthorizedError,
+                ConnectionRefusedError,
+            ),
+        )
+        status = ("retry" if attempt < 4 else "failed") if retryable else "uncertain"
+        delay = max(
+            getattr(exc, "retry_after", 0), [10, 60, 300, 300][min(attempt - 1, 3)]
+        )
+        values = dict(
+            status=status,
+            error=type(exc).__name__,
+            due=datetime.now(timezone.utc) + timedelta(seconds=delay)
+            if status == "retry"
+            else None,
+        )
+        logging.warning(
+            "Событие %s, попытка %s: %s (%s)",
+            row.id,
+            attempt,
+            status,
+            type(exc).__name__,
+        )
+        async with db.begin() as c:
+            await c.execute(
+                update(events).where(events.c.id == row.id).values(**values)
+            )
+        if isinstance(exc, TelegramRetryAfter):
+            raise
+        return False
+    mid = getattr(msg, "message_id", None)
+    async with db.begin() as c:
+        await c.execute(
+            update(events)
+            .where(events.c.id == row.id)
+            .values(
+                sent=func.now(),
+                status="sent",
+                error=None,
+                telegram_id=mid if isinstance(mid, int) else None,
+            )
+        )
+    return True
 
 
 async def audit(db, since):
@@ -194,6 +356,13 @@ async def audit(db, since):
             r.id: r
             for r in await c.execute(select(events).where(events.c.created >= since))
         }
+        for ev in sent.values():
+            if ev.kind == "recovered" or ev.status in (
+                "failed",
+                "uncertain",
+                "sending",
+            ):
+                print("Событие", ev.id, "тендер", ev.tender, ev.kind, ev.status)
         for scan in scans:
             expected = (
                 (set(scan.source_ids) - set(prior.source_ids)) & set(scan.matched_ids)
@@ -215,59 +384,6 @@ async def audit(db, since):
             prior = scan
         if not scans:
             print("Нет снимков за период")
-
-
-async def reconcile(db, source, since, filters):
-    """Compare archived ATI offers against stored observations, without enqueuing."""
-    async with db.connect() as c:
-        scans = (
-            await c.execute(
-                select(runs).where(runs.c.created >= since).order_by(runs.c.id)
-            )
-        ).all()
-        if not scans:
-            print("Нет снимков за период")
-            return
-        seen = {i for scan in scans for i in scan.source_ids}
-        end = scans[-1].created
-    data = await source.request(
-        "tenders/public/v1/tenders/search",
-        dict(take=500, skip=0, order_by=0, tender_type=None),
-    )
-    if data.get("is_boards_service_unavailable") or not data["tenders"]:
-        raise ValueError("Архив не доступен")
-    candidates = set()
-    for row in data["tenders"]:
-        t = row["tender"]
-        if t.get("close_date") and datetime.fromisoformat(t["close_date"]) < max(
-            since, scans[0].created
-        ):
-            continue
-        for phase in t["phases"]:
-            if (
-                phase["phase_type"] != 0
-                or not phase["start_date"]
-                or not phase["end_date"]
-            ):
-                continue
-            if (
-                datetime.fromisoformat(phase["start_date"]) <= end
-                and datetime.fromisoformat(phase["end_date"])
-                >= max(since, scans[0].created)
-                and matches(t, filters)
-            ):
-                candidates.add(t["id"])
-    print(
-        "Период снимков",
-        scans[0].created.isoformat(),
-        end.isoformat(),
-        "Записей в выборке ATI",
-        len(data["tenders"]),
-        "Из них подходят по срокам и фильтрам",
-        len(candidates),
-        "Не встречались в снимках, проверить вручную",
-        sorted(candidates - seen),
-    )
 
 
 preferences = Table("preferences", meta, pk(), Column("config", JSONB, nullable=False))
